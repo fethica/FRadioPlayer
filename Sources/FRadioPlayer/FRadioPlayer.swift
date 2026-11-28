@@ -103,8 +103,11 @@ open class FRadioPlayer: NSObject {
     /// Current metadata value of type `FRadioPlayer.Metadata`
     open private(set) var currentMetadata: Metadata? = nil {
         didSet {
+            artworkRequest += 1
+            let request = artworkRequest
             metadataChange(currentMetadata)
-            shouldGetArtwork(for: currentMetadata, enableArtwork)
+            guard request == artworkRequest else { return }
+            shouldGetArtwork(for: currentMetadata, request: request)
         }
     }
     
@@ -183,13 +186,10 @@ open class FRadioPlayer: NSObject {
     /// AVPlayer
     private var player: AVPlayer?
     
-    /// Last player item
-    private var lastPlayerItem: AVPlayerItem?
-    
     /// Default player item
     private(set) var playerItem: AVPlayerItem? {
         didSet {
-            playerItemDidChange()
+            playerItemDidChange(from: oldValue)
         }
     }
     
@@ -348,8 +348,15 @@ open class FRadioPlayer: NSObject {
         }
 
         guard let player = player else { return }
-        if player.currentItem == nil, playerItem != nil {
-            player.replaceCurrentItem(with: playerItem)
+        if let item = playerItem, player.currentItem !== item {
+            let creation = itemCreation
+            player.replaceCurrentItem(with: item)
+            guard creation == itemCreation, isItemAttached(item) else { return }
+            // A stop during the metadata reset keeps the item before its
+            // first attachment, so the progress observer may still be missing.
+            if timeObserver == nil, liveProgressObserver == nil {
+                installLiveProgressObserver()
+            }
         }
 
         isPlayImmediately ? player.playImmediately(atRate: 1.0) : player.play()
@@ -400,10 +407,11 @@ open class FRadioPlayer: NSObject {
         removeLiveProgressObserver()
         player?.replaceCurrentItem(with: nil)
         needsFreshItem = true
-        // playerItemDidChange detaches the observers, forgets lastPlayerItem
-        // and clears metadata and artwork
+        // playerItemDidChange detaches the observers and clears metadata and artwork.
         playerItem = nil
+        guard playerItem == nil else { return }
         duration = 0
+        guard playerItem == nil else { return }
         currentTime = 0
     }
 
@@ -421,11 +429,14 @@ open class FRadioPlayer: NSObject {
         resumeAfterInterruption = nil
         invalidateItemCreation()
         guard let player = player else { return }
+        let assignment = urlAssignment
         stallRecovery.cancel()
         setBuffering(false)
+        guard assignment == urlAssignment else { return }
 
         if duration != 0 {
             currentTime = 0
+            guard assignment == urlAssignment else { return }
             player.pause()
             player.seek(to: .zero)
         } else {
@@ -435,14 +446,18 @@ open class FRadioPlayer: NSObject {
             player.pause()
             player.replaceCurrentItem(with: nil)
             currentMetadata = nil
+            // A metadata observer can switch stations while this one stops.
+            guard assignment == urlAssignment else { return }
             currentArtworkURL = nil
         }
 
         // Stopping an in-flight load detaches the item, so the loading
         // lifecycle is over: without this, `state` freezes on .loading
         // (a proper .stopped/.idle case in State is a v1.0 vocabulary change)
+        guard assignment == urlAssignment else { return }
         if endingLoad, state == .loading {
             state = .loadingFinished
+            guard assignment == urlAssignment else { return }
         }
 
         playbackState = .stopped
@@ -508,7 +523,8 @@ open class FRadioPlayer: NSObject {
     private func radioURLDidChange(with url: URL?) {
         urlAssignment += 1
         let assignment = urlAssignment
-        resetPlayer()
+        resetPlayer(assignment: assignment)
+        guard assignment == urlAssignment else { return }
 
         // Exactly one itemDidChange per radioURL change, after all setup work
         guard let url = url else {
@@ -517,11 +533,8 @@ open class FRadioPlayer: NSObject {
             return
         }
 
-        // Reported when this assignment's item was attached (always the
-        // case without a configurator, as in 0.4.0) or when no newer
-        // assignment happened meanwhile. A newer assignment from inside the
-        // configurator (to nil, or to a URL whose creation was then stopped
-        // or replaced) already reported; a nested same-URL rebuild did not.
+        // Report an attached item or an assignment that stayed current.
+        // A newer assignment from a synchronous callback reports for itself.
         let creation = rebuildPipeline(with: url)
         if creation == .committed || assignment == urlAssignment {
             itemChange(with: url)
@@ -563,8 +576,8 @@ open class FRadioPlayer: NSObject {
     enum ItemCreation {
         /// The item was attached (and autoplayed if `isAutoPlay`)
         case committed
-        /// A stop, discard or URL change that attached nothing newer: the
-        /// item is dropped (or never built) and the next play() builds
+        /// A stop, discard or URL change that left no newer item. A plain
+        /// stop during the metadata reset can keep the item for the next play().
         case stopped
         /// A newer creation (a radioURL change or a nested rebuild) attached
         /// its item, which stays
@@ -615,21 +628,22 @@ open class FRadioPlayer: NSObject {
         guard creation == itemCreation else { return abandonCreation(creation) }
         committedCreation = creation
         playerItem = item
+        // The metadata reset or attachment can synchronously stop the player
+        // or replace the item. Callers must then skip their follow-up play().
+        guard creation == itemCreation else {
+            return committedCreation > creation ? .superseded : .stopped
+        }
         return .committed
     }
         
-    /** Reset all player item observers and create new ones
-     
-     */
-    private func playerItemDidChange() {
-        
-        guard lastPlayerItem != playerItem else { return }
-        
-        if let item = lastPlayerItem {
-            // Only pause if something was actually playing: tearing down an
-            // idle item must not emit a spurious playback state change
-            if isPlaying { pause() }
+    private func playerItemDidChange(from oldItem: AVPlayerItem?) {
+        let item = playerItem
+        guard oldItem !== item else { return }
+        let creation = itemCreation
 
+        if let item = oldItem {
+            removeFileTimeObserver()
+            removeLiveProgressObserver()
             NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: item)
             NotificationCenter.default.removeObserver(self, name: .AVPlayerItemPlaybackStalled, object: item)
             item.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status))
@@ -641,14 +655,11 @@ open class FRadioPlayer: NSObject {
             // comes next (a discard, a fresh item, another station)
             metadataOutput = makeMetadataOutput()
         }
-        
-        lastPlayerItem = playerItem
-        didStartPlaying = false
-        currentMetadata = nil
-        currentArtworkURL = nil
-        
-        if let item = playerItem {
-            NotificationCenter.default.addObserver(self, selector: #selector(itemDidPlayToEnd), name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
+
+        // Complete the observer swap before any synchronous host callback
+        // can discard or replace the new item.
+        if let item = item {
+            NotificationCenter.default.addObserver(self, selector: #selector(itemDidPlayToEnd), name: .AVPlayerItemDidPlayToEndTime, object: item)
             NotificationCenter.default.addObserver(self, selector: #selector(itemPlaybackStalled(_:)), name: .AVPlayerItemPlaybackStalled, object: item)
 
             item.addObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), options: [.old, .new], context: FRadioPlayer.itemKVOContext)
@@ -656,14 +667,24 @@ open class FRadioPlayer: NSObject {
             item.addObserver(self, forKeyPath: #keyPath(AVPlayerItem.isPlaybackLikelyToKeepUp), options: [.old, .new], context: FRadioPlayer.itemKVOContext)
             item.addObserver(self, forKeyPath: #keyPath(AVPlayerItem.duration), options: [.old, .new], context: FRadioPlayer.itemKVOContext)
             item.add(metadataOutput)
-            
-            player?.replaceCurrentItem(with: item)
-            // A live item's duration starts indefinite and may never change,
-            // so progress cannot wait for a duration notification. A finite
-            // duration later swaps this for the file observer.
-            installLiveProgressObserver()
-            if isAutoPlay { play() }
         }
+
+        // Tearing down an idle item must not emit a spurious playback state change.
+        if oldItem != nil, isPlaying { pause() }
+        guard creation == itemCreation else { return }
+        didStartPlaying = false
+        currentMetadata = nil
+        guard creation == itemCreation else { return }
+        currentArtworkURL = nil
+        guard creation == itemCreation, let item = item else { return }
+
+        player?.replaceCurrentItem(with: item)
+        guard creation == itemCreation else { return }
+        // A live item's duration starts indefinite and may never change,
+        // so progress cannot wait for a duration notification. A finite
+        // duration later swaps this for the file observer.
+        installLiveProgressObserver()
+        if creation == itemCreation, isAutoPlay { play() }
     }
     
     private func makeMetadataOutput() -> AVPlayerItemMetadataOutput {
@@ -672,13 +693,8 @@ open class FRadioPlayer: NSObject {
         return output
     }
 
-    private func shouldGetArtwork(for metadata: FRadioPlayer.Metadata?, _ enabled: Bool) {
-        // Any newer metadata, including none after a station change or a
-        // stop, supersedes a lookup still in flight
-        artworkRequest += 1
-        let request = artworkRequest
-
-        guard enabled else { return }
+    private func shouldGetArtwork(for metadata: FRadioPlayer.Metadata?, request: Int) {
+        guard enableArtwork else { return }
         guard let metadata = metadata else {
             currentArtworkURL = nil
             return
@@ -699,7 +715,7 @@ open class FRadioPlayer: NSObject {
         player?.replaceCurrentItem(with: playerItem)
     }
     
-    private func resetPlayer() {
+    private func resetPlayer(assignment: Int) {
         if let timeObserver = timeObserver {
             player?.removeTimeObserver(timeObserver)
             self.timeObserver = nil
@@ -707,15 +723,17 @@ open class FRadioPlayer: NSObject {
         removeLiveProgressObserver()
         
         stop()
+        guard assignment == urlAssignment else { return }
         stallRecovery.cancel()
         timeControlObservation?.invalidate()
         timeControlObservation = nil
         didStartPlaying = false
         needsFreshItem = false
-        playerItem = nil
-        lastPlayerItem = nil
         player = nil
+        playerItem = nil
+        guard assignment == urlAssignment else { return }
         duration = 0
+        guard assignment == urlAssignment else { return }
         currentTime = 0
     }
     
@@ -995,11 +1013,14 @@ open class FRadioPlayer: NSObject {
 
     func bufferEmptyDidChange(_ item: AVPlayerItem, isEmpty: Bool) {
         guard isItemAttached(item), isEmpty else { return }
+        let creation = itemCreation
         state = .loading
-        if playbackState == .playing {
-            setBuffering(true)
-            reportStall(.bufferEmpty)
-        }
+        // These callbacks can change the attached item or playback intent.
+        guard creation == itemCreation, isItemAttached(item), playbackState == .playing else { return }
+        setBuffering(true)
+        guard creation == itemCreation, isItemAttached(item), playbackState == .playing else { return }
+        reportStall(.bufferEmpty)
+        guard creation == itemCreation, isItemAttached(item) else { return }
         checkNetworkInterruption()
     }
 
