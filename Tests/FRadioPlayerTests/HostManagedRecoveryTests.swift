@@ -21,7 +21,14 @@ final class HostManagedRecoveryTests: XCTestCase {
         var buffering: [Bool] = []
         var progress: [TimeInterval] = []
         var offMain = 0
+        var onLoading: ((FRadioPlayer) -> Void)?
+        var onBuffering: ((FRadioPlayer) -> Void)?
 
+        func radioPlayer(_ player: FRadioPlayer, playerStateDidChange state: FRadioPlayer.State) {
+            guard state == .loading, let action = onLoading else { return }
+            onLoading = nil
+            action(player)
+        }
         func radioPlayerDidDetectStall(_ player: FRadioPlayer, reason: FRadioPlayer.StallReason) {
             if !Thread.isMainThread { offMain += 1 }
             stalls.append(reason)
@@ -29,6 +36,9 @@ final class HostManagedRecoveryTests: XCTestCase {
         func radioPlayer(_ player: FRadioPlayer, bufferingDidChange isBuffering: Bool) {
             if !Thread.isMainThread { offMain += 1 }
             buffering.append(isBuffering)
+            guard isBuffering, let action = onBuffering else { return }
+            onBuffering = nil
+            action(player)
         }
         func radioPlayer(_ player: FRadioPlayer, didObserveProgress time: TimeInterval) {
             if !Thread.isMainThread { offMain += 1 }
@@ -95,6 +105,39 @@ final class HostManagedRecoveryTests: XCTestCase {
         XCTAssertEqual(recorder.stalls, [.bufferEmpty])
         XCTAssertFalse(player.stallRecovery.isActive)
         XCTAssertEqual(recorder.buffering, [true])
+    }
+
+    func testBufferEmptyDoesNotReportStallAfterStopFromBufferingCallback() throws {
+        let player = startFixture(policy: .automatic)
+        let item = try XCTUnwrap(player.playerItem)
+        player.handleTimeControlStatus(.playing)
+        recorder.onBuffering = { $0.stop() }
+
+        player.bufferEmptyDidChange(item, isEmpty: true)
+
+        XCTAssertEqual(recorder.buffering, [true, false])
+        XCTAssertEqual(recorder.stalls, [])
+        XCTAssertFalse(player.stallRecovery.isActive)
+        XCTAssertEqual(player.playbackState, .stopped)
+    }
+
+    func testBufferEmptyDoesNotReportStallAfterSwitchFromLoadingCallback() throws {
+        let player = startFixture(policy: .automatic)
+        let item = try XCTUnwrap(player.playerItem)
+        let other = try TestAudio.silentWAV(seconds: 1)
+        file = other
+        player.handleTimeControlStatus(.playing)
+        recorder.onLoading = { $0.radioURL = other }
+
+        player.bufferEmptyDidChange(item, isEmpty: true)
+
+        XCTAssertEqual(player.radioURL, other)
+        let replacement = try XCTUnwrap(player.attachedItem)
+        XCTAssertFalse(replacement === item)
+        XCTAssertEqual(player.playbackState, .playing)
+        XCTAssertEqual(recorder.buffering, [])
+        XCTAssertEqual(recorder.stalls, [])
+        XCTAssertFalse(player.stallRecovery.isActive)
     }
 
     func testHostManagedReconnectIsReported() {
