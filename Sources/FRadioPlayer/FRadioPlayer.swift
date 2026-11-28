@@ -1173,7 +1173,7 @@ extension FRadioPlayer {
     ///   still runs, and the legacy playTimeDidChange callback may discard
     ///   or replace the item: progress is only reported for the item the
     ///   sample was taken from, still current after the legacy callback.
-    private func periodicTimeUpdate(_ time: CMTime, generation: Int) {
+    internal func periodicTimeUpdate(_ time: CMTime, generation: Int) {
         guard !hasPlayedToEndTime else { return }
         let item = playerItem
         let playedTime = CMTimeGetSeconds(time)
