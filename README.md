@@ -36,6 +36,7 @@ open FRadioPlayerDemo.xcodeproj
 - [x] Support bluetooth playback
 - [x] Network interruptions handling
 - [x] Automatic stall recovery with bounded retries (reload with backoff, clean error state when the stream is gone)
+- [x] Host-managed recovery, classified failures and item seams for apps that own playback (0.5.0)
 - [x] Support for Swift Package Manager SPM
 
 ## Requirements
@@ -108,13 +109,73 @@ See the [0.4.0 release notes and migration guide](.github/release-notes/0.4.0.md
 
 On iOS and tvOS the player sets the shared `AVAudioSession` category to `.playback`, with the default mode and no category options, when `FRadioPlayer.shared` is first accessed. The playback category supports AirPlay and Bluetooth A2DP without additional options on iOS.
 
-An app that owns its audio session opts out before its first access to `shared`, for example in its `App` initializer or `application(_:didFinishLaunchingWithOptions:)`:
+An app that owns its audio session opts out on the main actor before its first access to `shared`, for example in its `App` initializer or `application(_:didFinishLaunchingWithOptions:)`:
 
 ```swift
 FRadioPlayer.configuresAudioSession = false
 ```
 
 Setting it after `shared` exists has no effect. The player never activates or deactivates the session.
+
+## Host-managed recovery and seams
+
+Since 0.5.0 an app that wants to own retries, interruptions or the audio pipeline can take them over. Every seam is opt-in: with the defaults the player behaves exactly as in 0.4.0.
+
+| Seam | Default | What it lets the host do |
+| --- | --- | --- |
+| `recoveryPolicy` | `.automatic` | `.hostManaged` stops the built-in 2/4/8 s reload ladder. The player only reports stalls. |
+| `radioPlayerDidDetectStall(_:reason:)` | no-op | Hear about `.bufferEmpty`, `.networkReconnected` and `.playbackStalledNotification` while playback is wanted, under either policy. |
+| `radioPlayer(_:bufferingDidChange:)` | no-op | Track waiting-for-data periods (deduplicated). Starts on `timeControlStatus` waiting or buffer-empty with playback wanted; ends on `timeControlStatus` playing or paused, pause, stop and failure. `isPlaybackLikelyToKeepUp` is not a source (it only drives the legacy `state`). |
+| `radioPlayer(_:didObserveProgress:)` | no-op | A tick every 0.5 s while time advances, for files and live streams (from attachment, even if the duration stays indefinite), for watchdogs. AVPlayer also ticks on start, stop and time jumps: compare successive times. |
+| `lastFailure`, `radioPlayer(_:didFail:)` | no-op | A classified `Failure` (`.notFound`, `.forbidden`, `.unauthorized`, `.network`, `.timeout`, `.decode`, `.stalledExhausted`, `.unknown`, plus domain, code and HTTP status) delivered before the `.error` state. |
+| `stop(discardingItem:)` | `stop()` keeps the item | `true` drops the item, metadata and artwork, so the next `play()` reconnects with a fresh item. |
+| `playerItemConfigurator` | `nil` | Configure every new `AVPlayerItem` before it is attached, for example to install an `audioMix`. |
+| `itemGeneration` | starts at 0 | Increments on every new item, to tell a fresh item from a reattached one. |
+| `resumesAfterInterruption`, `radioPlayer(_:interruptionEnded:)` | `true`, no-op | `false` keeps the player paused when an interruption ends; the callback says whether resuming is warranted. |
+
+A host that owns its retry ladder:
+
+```swift
+@MainActor
+final class PlaybackAuthority: FRadioPlayerObserver {
+    let player = FRadioPlayer.shared
+
+    init() {
+        player.recoveryPolicy = .hostManaged
+        player.resumesAfterInterruption = false
+        player.playerItemConfigurator = { item in
+            item.audioMix = makeLoudnessMix(for: item)   // your tap
+        }
+        player.addObserver(self)
+    }
+
+    func radioPlayerDidDetectStall(_ player: FRadioPlayer, reason: FRadioPlayer.StallReason) {
+        scheduleRetry()   // your backoff, which ends in retry()
+    }
+
+    func radioPlayer(_ player: FRadioPlayer, didFail failure: FRadioPlayer.Failure) {
+        switch failure.kind {
+        case .notFound, .decode: break          // terminal: tell the user
+        default: scheduleRetry()
+        }
+    }
+
+    func radioPlayer(_ player: FRadioPlayer, interruptionEnded shouldResume: Bool) {
+        if shouldResume { player.play() }
+    }
+
+    func retry() {
+        player.stop(discardingItem: true)   // reconnect, don't resume
+        player.play()
+    }
+}
+```
+
+Notes:
+
+- Callbacks arrive on the main actor. Don't drive the player from inside `didFail`; it runs before `.error` is published, so schedule the retry instead.
+- The configurator runs on the main actor for every new item (URL change, `play()` after an error, `play()` after `stop(discardingItem: true)`), never for a reattached one. Don't retain the item. A stop, discard or URL change made inside the configurator wins: that item is dropped, not attached. The same holds for one made from the `.loading` callback of the rebuild that follows `stop(discardingItem: true)`. Metadata already queued for a discarded or replaced item is dropped.
+- Switching `recoveryPolicy` to `.hostManaged` cancels a reload the library already scheduled.
 
 ## Usage
 
@@ -201,7 +262,7 @@ player.seek(to: 30) {
 
 The completion is always called exactly once, on the main actor, after `seek` returns. That includes a live stream or an item whose duration isn't known yet (no seek happens), no loaded item, and a seek that is superseded by a newer one. Seeking keeps the playback intent: a playing player keeps playing, a paused or stopped player stays that way, and a pause issued while the seek is in flight wins.
 
-For live streams, `pause()` keeps the item and its connection, and resumes from the buffered position. `stop()` drops the connection and clears metadata and artwork; the next `play()` reconnects.
+For live streams, `pause()` keeps the item attached and resumes from the buffered position. `stop()` detaches the item and clears metadata and artwork, but keeps the item: the next `play()` reattaches that same item, it does not build a new one. To reconnect with a fresh asset and item, call `stop(discardingItem: true)` before `play()`.
 
 ### Observer methods
 
@@ -257,7 +318,7 @@ The test suite covers the public API contract, metadata extraction, the artwork 
 
 ## Author
 
-[Fethi El Hassasna](https://twitter.com/fethica)
+[@fethica](https://fethica.com)
 
 ## License
 

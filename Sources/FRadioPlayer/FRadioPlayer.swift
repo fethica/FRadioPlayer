@@ -136,12 +136,48 @@ open class FRadioPlayer: NSObject {
         }
     }
     
+    /// Who recovers a stalled stream (default `.automatic`, the 0.4.0
+    /// ladder). Switching to `.hostManaged` cancels any pending library
+    /// reload. See `RecoveryPolicy`.
+    public var recoveryPolicy: RecoveryPolicy = .automatic {
+        didSet {
+            if recoveryPolicy == .hostManaged { stallRecovery.cancel() }
+        }
+    }
+
+    /// Called with every newly created `AVPlayerItem`, on the main actor,
+    /// before the item is attached to the player: the place to install an
+    /// `audioMix` (for example a processing tap). It is not called when
+    /// `play()` reattaches a kept item. Do not retain the item; it is
+    /// replaced on every `radioURL` change, on `play()` after an error and
+    /// after `stop(discardingItem: true)`. A stop, discard or `radioURL`
+    /// change made from inside the call wins: the item being configured is
+    /// then dropped instead of attached. Default `nil`. Since 0.5.0.
+    public var playerItemConfigurator: (@MainActor (AVPlayerItem) -> Void)?
+
+    /// Increments every time the player creates a new item, so a host can
+    /// tell a fresh item from a reattached one. Since 0.5.0.
+    public private(set) var itemGeneration = 0
+
+    /// Whether the player calls `play()` itself when an interruption ends
+    /// with `shouldResume` and playback was running when it began (default
+    /// `true`, the 0.4.0 behaviour). With `false` the player stays paused
+    /// and `radioPlayer(_:interruptionEnded:)` tells the host whether a
+    /// resume is warranted. Since 0.5.0.
+    public var resumesAfterInterruption = true
+
+    /// The failure behind the latest `.error` state, set just before
+    /// observers get `radioPlayer(_:didFail:)`. Cleared when a new item is
+    /// created (a radioURL change, or play() rebuilding after an error).
+    public private(set) var lastFailure: Failure?
+
     // MARK: - Internal / Private properties
     
     /// Observations
     var observations = [ObjectIdentifier : Observation]()
     
-    /// Metadata Output
+    /// Metadata output of the current item. A detached item's output is
+    /// replaced, so a delivery already queued for it is recognised as stale.
     var metadataOutput: AVPlayerItemMetadataOutput
     
     /// AVPlayer
@@ -160,8 +196,21 @@ open class FRadioPlayer: NSObject {
     /// Network path monitor for interruption handling
     private let pathMonitor = NWPathMonitor()
 
+    /// Network connectivity as last reported by the path monitor
+    struct Connectivity {
+        /// Whether the latest path was satisfied
+        var isConnected = false
+        /// Whether any path was received yet. The monitor delivers the
+        /// current path right after it starts: that first snapshot seeds
+        /// connectivity, it is not a restoration.
+        var hasSnapshot = false
+    }
+
+    /// Internal so tests can replay a cold start
+    var connectivity = Connectivity()
+
     /// Current network connectivity
-    private var isConnected = false
+    private var isConnected: Bool { connectivity.isConnected }
     
     /// Key-value observing context
     private let requiredAssetKeys = [
@@ -171,6 +220,30 @@ open class FRadioPlayer: NSObject {
     
     /// Player time observer
     private var timeObserver: Any?
+
+    /// Progress-only time observer for live streams, where the file time
+    /// observer is removed. Feeds `didObserveProgress` and nothing else.
+    private(set) var liveProgressObserver: Any?
+
+    /// Set by stop(discardingItem: true): the next play() builds a fresh
+    /// item for the kept URL. Cleared when an item is constructed and by a
+    /// URL change; a play() nested in that rebuild's `.loading` callback
+    /// builds instead of the outer one (the creation token decides).
+    private var needsFreshItem = false
+
+    /// Identifies the item creation in flight; bumped by every new creation
+    /// and by every stop, discard or URL change (see `setupPlayer`)
+    private var itemCreation = 0
+
+    /// The latest creation whose item was attached
+    private var committedCreation = 0
+
+    /// Counts radioURL assignments, separately from item creations: a
+    /// rebuild for the same URL is not a new assignment
+    private var urlAssignment = 0
+
+    /// Whether the player is waiting for data while playback is wanted
+    private(set) var isBuffering = false
 
     /// Item played to the end
     private var hasPlayedToEndTime = false
@@ -200,6 +273,7 @@ open class FRadioPlayer: NSObject {
         metadataOutput = AVPlayerItemMetadataOutput(identifiers: nil)
         
         super.init()
+        metadataOutput.setDelegate(self, queue: DispatchQueue.main)
 
         Self.configureAudioSessionIfNeeded { try? Self.applyPlaybackCategory() }
 
@@ -215,9 +289,6 @@ open class FRadioPlayer: NSObject {
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "FRadioPlayer.pathMonitor"))
-        
-        // Setup Metadata Output Delegate
-        metadataOutput.setDelegate(self, queue: DispatchQueue.main)
 
         // Stall recovery wiring: attempts reload while the stall persists,
         // gives up into a stopped + error state when the ladder exhausts
@@ -232,7 +303,8 @@ open class FRadioPlayer: NSObject {
             return false // success surfaces as .playing, which cancels the ladder
         }
         stallRecovery.onExhausted = { [weak self] in
-            self?.failPlayback()
+            guard let self = self else { return }
+            self.failPlayback(.stalledExhausted(attempts: self.stallRecovery.intervals.count))
         }
     }
     
@@ -263,9 +335,16 @@ open class FRadioPlayer: NSObject {
 
         // A failed pipeline is terminal (failed AVPlayerItems can never play
         // again): pressing play after an error rebuilds from the URL instead
-        // of reattaching the dead item
-        if state == .error, let url = radioURL {
-            rebuildPipeline(with: url)
+        // of reattaching the dead item. So does the first play after
+        // stop(discardingItem: true), as a creation that owns its token
+        // before `.loading` is published: a stop, discard, URL change or
+        // nested rebuild issued from that callback or the configurator wins,
+        // and this call then leaves the player alone.
+        if state == .error || needsFreshItem, let url = radioURL {
+            let creation = needsFreshItem
+                ? rebuildDiscardedItem(with: url)
+                : rebuildPipeline(with: url)
+            guard creation == .committed else { return }
         }
 
         guard let player = player else { return }
@@ -285,6 +364,7 @@ open class FRadioPlayer: NSObject {
         guard let player = player else { return }
         stallRecovery.cancel()
         player.pause()
+        setBuffering(false)
         playbackState = .paused
     }
     
@@ -296,13 +376,53 @@ open class FRadioPlayer: NSObject {
         stopPlayback(endingLoad: true)
     }
 
+    /**
+     Stops playback and optionally drops the current item.
+
+     `stop(discardingItem: false)` is `stop()`: the item is kept and the
+     next `play()` reattaches it. With `true` the item is also detached and
+     released along with its metadata, artwork, duration and time, so the
+     next `play()` for the same `radioURL` builds a fresh asset and item
+     (`itemGeneration` increments and `playerItemConfigurator` runs). Use it
+     for a live stop that must reconnect, not resume. Since 0.5.0.
+
+     - parameter discardingItem: whether to drop the current item
+     */
+    public func stop(discardingItem: Bool) {
+        stop()
+        guard discardingItem else { return }
+        discardItem()
+    }
+
+    private func discardItem() {
+        invalidateItemCreation()
+        removeFileTimeObserver()
+        removeLiveProgressObserver()
+        player?.replaceCurrentItem(with: nil)
+        needsFreshItem = true
+        // playerItemDidChange detaches the observers, forgets lastPlayerItem
+        // and clears metadata and artwork
+        playerItem = nil
+        duration = 0
+        currentTime = 0
+    }
+
+    private func removeFileTimeObserver() {
+        if let timeObserver = timeObserver {
+            player?.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+    }
+
     /// - parameter endingLoad: whether an in-flight load reports
     ///   `.loadingFinished`. A failure passes `false` and reports `.error`
     ///   instead, so observers never see a transient "finished" state.
     private func stopPlayback(endingLoad: Bool) {
         resumeAfterInterruption = nil
+        invalidateItemCreation()
         guard let player = player else { return }
         stallRecovery.cancel()
+        setBuffering(false)
 
         if duration != 0 {
             currentTime = 0
@@ -386,21 +506,47 @@ open class FRadioPlayer: NSObject {
     // MARK: - Private helpers
     
     private func radioURLDidChange(with url: URL?) {
+        urlAssignment += 1
+        let assignment = urlAssignment
         resetPlayer()
 
         // Exactly one itemDidChange per radioURL change, after all setup work
-        defer { itemChange(with: url) }
+        guard let url = url else {
+            state = .urlNotSet
+            itemChange(with: nil)
+            return
+        }
 
-        guard let url = url else { state = .urlNotSet; return }
-
-        rebuildPipeline(with: url)
+        // Reported when this assignment's item was attached (always the
+        // case without a configurator, as in 0.4.0) or when no newer
+        // assignment happened meanwhile. A newer assignment from inside the
+        // configurator (to nil, or to a URL whose creation was then stopped
+        // or replaced) already reported; a nested same-URL rebuild did not.
+        let creation = rebuildPipeline(with: url)
+        if creation == .committed || assignment == urlAssignment {
+            itemChange(with: url)
+        }
     }
 
     /// Builds a fresh asset + item for the URL. Used on every radioURL change
     /// and on play() after a fatal error (failed items cannot be reused).
-    private func rebuildPipeline(with url: URL) {
+    @discardableResult
+    private func rebuildPipeline(with url: URL) -> ItemCreation {
         state = .loading
+        return setupPlayer(with: makeAsset(url), creation: nil)
+    }
 
+    /// The fresh item requested by stop(discardingItem: true). Unlike the
+    /// 0.4.0 rebuilds, it owns its creation token before `.loading` is
+    /// published and checks it again before constructing anything.
+    private func rebuildDiscardedItem(with url: URL) -> ItemCreation {
+        let creation = beginItemCreation()
+        state = .loading
+        guard creation == itemCreation else { return abandonCreation(creation) }
+        return setupPlayer(with: makeAsset(url), creation: creation)
+    }
+
+    private func makeAsset(_ url: URL) -> AVURLAsset {
         // No AVURLAssetPreferPreciseDurationAndTimingKey: `false` is already
         // the default, and passing it explicitly stopped a rebuilt item from
         // loading after an earlier failure on iOS (play-after-error)
@@ -410,11 +556,45 @@ open class FRadioPlayer: NSObject {
             options["AVURLAssetHTTPHeaderFieldsKey"] = httpHeaderFields
         }
 
-        let asset = AVURLAsset(url: url, options: options)
-        setupPlayer(with: asset)
+        return AVURLAsset(url: url, options: options)
     }
-    
-    private func setupPlayer(with asset: AVURLAsset) {
+
+    /// How an item creation ended once the configurator returned
+    enum ItemCreation {
+        /// The item was attached (and autoplayed if `isAutoPlay`)
+        case committed
+        /// A stop, discard or URL change that attached nothing newer: the
+        /// item is dropped (or never built) and the next play() builds
+        case stopped
+        /// A newer creation (a radioURL change or a nested rebuild) attached
+        /// its item, which stays
+        case superseded
+    }
+
+    /// Any stop, discard or URL change invalidates a creation in flight
+    private func invalidateItemCreation() {
+        itemCreation += 1
+    }
+
+    /// Starts a creation; any later creation, stop, discard or URL change
+    /// makes its token stale
+    private func beginItemCreation() -> Int {
+        itemCreation += 1
+        return itemCreation
+    }
+
+    /// A stale creation steps aside: a newer attached item stays, otherwise
+    /// nothing is attached and the next play() builds fresh
+    private func abandonCreation(_ creation: Int) -> ItemCreation {
+        if committedCreation > creation { return .superseded }
+        if playerItem != nil { discardItem() }
+        needsFreshItem = true
+        return .stopped
+    }
+
+    /// - parameter creation: a token the caller already owns, or nil to
+    ///   start one here (the 0.4.0 rebuilds, which publish `.loading` first)
+    private func setupPlayer(with asset: AVURLAsset, creation owned: Int?) -> ItemCreation {
 
         if player == nil {
             player = AVPlayer()
@@ -423,7 +603,19 @@ open class FRadioPlayer: NSObject {
             observeTimeControlStatus()
         }
         
-        playerItem = AVPlayerItem(asset: asset, automaticallyLoadedAssetKeys: requiredAssetKeys)
+        lastFailure = nil
+        let creation = owned ?? beginItemCreation()
+        let item = AVPlayerItem(asset: asset, automaticallyLoadedAssetKeys: requiredAssetKeys)
+        itemGeneration += 1
+        needsFreshItem = false
+        playerItemConfigurator?(item)
+
+        // The configurator may have stopped, discarded or switched URL:
+        // attaching (and autoplaying) this item now would undo that
+        guard creation == itemCreation else { return abandonCreation(creation) }
+        committedCreation = creation
+        playerItem = item
+        return .committed
     }
         
     /** Reset all player item observers and create new ones
@@ -439,11 +631,15 @@ open class FRadioPlayer: NSObject {
             if isPlaying { pause() }
 
             NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: item)
+            NotificationCenter.default.removeObserver(self, name: .AVPlayerItemPlaybackStalled, object: item)
             item.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.status))
             item.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.isPlaybackBufferEmpty))
             item.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.isPlaybackLikelyToKeepUp))
             item.removeObserver(self, forKeyPath: #keyPath(AVPlayerItem.duration))
             item.remove(metadataOutput)
+            // Groups the old output already queued must not describe what
+            // comes next (a discard, a fresh item, another station)
+            metadataOutput = makeMetadataOutput()
         }
         
         lastPlayerItem = playerItem
@@ -453,6 +649,7 @@ open class FRadioPlayer: NSObject {
         
         if let item = playerItem {
             NotificationCenter.default.addObserver(self, selector: #selector(itemDidPlayToEnd), name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
+            NotificationCenter.default.addObserver(self, selector: #selector(itemPlaybackStalled(_:)), name: .AVPlayerItemPlaybackStalled, object: item)
 
             item.addObserver(self, forKeyPath: #keyPath(AVPlayerItem.status), options: [.old, .new], context: FRadioPlayer.itemKVOContext)
             item.addObserver(self, forKeyPath: #keyPath(AVPlayerItem.isPlaybackBufferEmpty), options: [.old, .new], context: FRadioPlayer.itemKVOContext)
@@ -461,10 +658,20 @@ open class FRadioPlayer: NSObject {
             item.add(metadataOutput)
             
             player?.replaceCurrentItem(with: item)
+            // A live item's duration starts indefinite and may never change,
+            // so progress cannot wait for a duration notification. A finite
+            // duration later swaps this for the file observer.
+            installLiveProgressObserver()
             if isAutoPlay { play() }
         }
     }
     
+    private func makeMetadataOutput() -> AVPlayerItemMetadataOutput {
+        let output = AVPlayerItemMetadataOutput(identifiers: nil)
+        output.setDelegate(self, queue: DispatchQueue.main)
+        return output
+    }
+
     private func shouldGetArtwork(for metadata: FRadioPlayer.Metadata?, _ enabled: Bool) {
         // Any newer metadata, including none after a station change or a
         // stop, supersedes a lookup still in flight
@@ -497,12 +704,14 @@ open class FRadioPlayer: NSObject {
             player?.removeTimeObserver(timeObserver)
             self.timeObserver = nil
         }
+        removeLiveProgressObserver()
         
         stop()
         stallRecovery.cancel()
         timeControlObservation?.invalidate()
         timeControlObservation = nil
         didStartPlaying = false
+        needsFreshItem = false
         playerItem = nil
         lastPlayerItem = nil
         player = nil
@@ -563,13 +772,27 @@ open class FRadioPlayer: NSObject {
     /// Resumes only when the system allows it and the player was playing
     /// when the interruption began. Does nothing when no interruption is
     /// pending or the user already played, paused or stopped during it.
+    /// Observers then get `interruptionEnded` with whether a resume is
+    /// warranted, after the player acted on it (or, with
+    /// `resumesAfterInterruption == false`, left it to the host).
     func interruptionEnded(shouldResume: Bool) {
-        guard let resume = resumeAfterInterruption else { return }
+        guard let resume = resumeAfterInterruption else {
+            reportInterruptionEnded(shouldResume: false)
+            return
+        }
         resumeAfterInterruption = nil
-        if shouldResume, resume {
-            play()
+        let warranted = shouldResume && resume
+        if warranted {
+            if resumesAfterInterruption { play() }
         } else {
             pause()
+        }
+        reportInterruptionEnded(shouldResume: warranted)
+    }
+
+    private func reportInterruptionEnded(shouldResume: Bool) {
+        notifiyObservers { observer in
+            observer.radioPlayer(self, interruptionEnded: shouldResume)
         }
     }
     
@@ -594,31 +817,44 @@ open class FRadioPlayer: NSObject {
             stallRecovery.cancel()
             // Audio is flowing: a lingering .loading would be out of sync
             if state == .loading { state = .loadingFinished }
+            setBuffering(false)
         case .waitingToPlayAtSpecifiedRate:
             // Waiting with playback intent is loading, whatever came before
             // (keeps state in sync when a stopped item is reattached by play)
             if playbackState == .playing, state != .error {
                 state = .loading
             }
-            // Only recover mid-playback stalls: initial buffering manages itself
-            guard didStartPlaying, playbackState == .playing else { return }
+            if playbackState == .playing { setBuffering(true) }
+            // Only recover mid-playback stalls: initial buffering manages
+            // itself. A host-managed player never schedules a reload.
+            guard recoveryPolicy == .automatic, didStartPlaying, playbackState == .playing else { return }
             stallRecovery.start()
         case .paused:
-            break
+            setBuffering(false)
         @unknown default:
             break
         }
     }
 
     private func networkPathDidChange(_ path: NWPath) {
-        let isNowConnected = path.status == .satisfied
+        connectivityDidChange(isConnected: path.status == .satisfied)
+    }
 
+    func connectivityDidChange(isConnected isNowConnected: Bool) {
         // Recover playback when the connection comes back after being lost
         if isNowConnected, !isConnected {
+            // Only a path restored after a known unsatisfied one is a
+            // reconnect; the monitor's first snapshot just seeds the state
+            if connectivity.hasSnapshot, playerItem != nil, playbackState == .playing {
+                reportStall(.networkReconnected)
+            }
+            // 0.4.0 behaviour kept as is: `isConnected` is still false here,
+            // so this call never starts the ladder (see the 0.5.0 notes)
             checkNetworkInterruption()
         }
 
-        isConnected = isNowConnected
+        connectivity.isConnected = isNowConnected
+        connectivity.hasSnapshot = true
     }
 
     // Buffer-empty and network-reconnect signals route into the recovery
@@ -626,6 +862,7 @@ open class FRadioPlayer: NSObject {
     // time, which removes the old captured-item race.
     private func checkNetworkInterruption() {
         guard
+            recoveryPolicy == .automatic,
             let item = playerItem,
             !item.isPlaybackLikelyToKeepUp,
             isConnected,
@@ -719,6 +956,12 @@ open class FRadioPlayer: NSObject {
         player?.currentItem === item
     }
 
+    /// The item the AVPlayer currently holds (nil when detached). Tests use
+    /// it to tell a retained item from a reattached or fresh one.
+    var attachedItem: AVPlayerItem? {
+        player?.currentItem
+    }
+
     func itemStatusDidChange(_ item: AVPlayerItem, newStatus: AVPlayerItem.Status?) {
         guard isItemAttached(item) else { return }
         let status = newStatus ?? .unknown
@@ -727,7 +970,7 @@ open class FRadioPlayer: NSObject {
         case .readyToPlay:
             state = .readyToPlay
         case .failed:
-            failPlayback()
+            failPlayback(.classify(error: item.error, errorLog: item.errorLog()?.events.last.map(ErrorLogEntry.init)))
         default:
             break
         }
@@ -735,15 +978,97 @@ open class FRadioPlayer: NSObject {
 
     /// A fatal playback failure: stop cleanly (releases the connection,
     /// resets the playback state so play buttons don't lie) and report error.
-    private func failPlayback() {
+    /// The failure is recorded and reported after playback stops and
+    /// before `.error` is published.
+    private func failPlayback(_ failure: Failure) {
         stopPlayback(endingLoad: false)
+        lastFailure = failure
+        notifiyObservers { observer in
+            observer.radioPlayer(self, didFail: failure)
+        }
         state = .error
     }
 
     func itemBufferEmptyDidChange(_ item: AVPlayerItem) {
-        guard isItemAttached(item), item.isPlaybackBufferEmpty else { return }
+        bufferEmptyDidChange(item, isEmpty: item.isPlaybackBufferEmpty)
+    }
+
+    func bufferEmptyDidChange(_ item: AVPlayerItem, isEmpty: Bool) {
+        guard isItemAttached(item), isEmpty else { return }
         state = .loading
+        if playbackState == .playing {
+            setBuffering(true)
+            reportStall(.bufferEmpty)
+        }
         checkNetworkInterruption()
+    }
+
+    // MARK: - Host watchdog signals
+
+    /// AVFoundation posts this on an unspecified thread: reduce it to the
+    /// item's identity, then hop like the item KVO does
+    @objc nonisolated func itemPlaybackStalled(_ notification: Notification) {
+        guard let item = notification.object as? AVPlayerItem else { return }
+        let itemID = ObjectIdentifier(item)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { playbackStalled(itemID: itemID) }
+        } else {
+            Task { @MainActor [weak self] in self?.playbackStalled(itemID: itemID) }
+        }
+    }
+
+    private func playbackStalled(itemID: ObjectIdentifier) {
+        guard let item = playerItem, ObjectIdentifier(item) == itemID,
+              playbackState == .playing else { return }
+        reportStall(.playbackStalledNotification)
+    }
+
+    private func reportStall(_ reason: StallReason) {
+        notifiyObservers { observer in
+            observer.radioPlayerDidDetectStall(self, reason: reason)
+        }
+    }
+
+    private func setBuffering(_ value: Bool) {
+        guard isBuffering != value else { return }
+        isBuffering = value
+        notifiyObservers { observer in
+            observer.radioPlayer(self, bufferingDidChange: value)
+        }
+    }
+
+    func reportProgress(_ time: CMTime) {
+        let seconds = CMTimeGetSeconds(time)
+        guard seconds.isFinite else { return }
+        notifiyObservers { observer in
+            observer.radioPlayer(self, didObserveProgress: seconds)
+        }
+    }
+
+    /// Progress only, for host watchdogs: legacy `currentTime` and
+    /// `playTimeDidChange` are untouched. Bound to the current item
+    /// generation, so a tick queued for an older item is dropped.
+    private func installLiveProgressObserver() {
+        removeLiveProgressObserver()
+        let generation = itemGeneration
+        let interval = CMTime(seconds: 0.5, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        liveProgressObserver = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main, using: { [weak self] time in
+            MainActor.assumeIsolated {
+                self?.liveProgressTick(time, generation: generation)
+            }
+        })
+    }
+
+    private func liveProgressTick(_ time: CMTime, generation: Int) {
+        guard playerItem != nil, itemGeneration == generation else { return }
+        reportProgress(time)
+    }
+
+    private func removeLiveProgressObserver() {
+        if let observer = liveProgressObserver {
+            player?.removeTimeObserver(observer)
+            liveProgressObserver = nil
+        }
     }
 
     func itemKeepUpDidChange(_ item: AVPlayerItem) {
@@ -766,6 +1091,10 @@ extension FRadioPlayer: @preconcurrency AVPlayerItemMetadataOutputPushDelegate {
     
     /// :nodoc:
     public func metadataOutput(_ output: AVPlayerItemMetadataOutput, didOutputTimedMetadataGroups groups: [AVTimedMetadataGroup], from track: AVPlayerItemTrack?) {
+        // Only the current item's output counts: a delivery queued before
+        // its item was discarded or replaced is dropped (no metadata, no
+        // artwork lookup)
+        guard output === metadataOutput else { return }
         currentMetadata = metadataExtractor.extract(from: groups)
     }
 }
@@ -818,10 +1147,18 @@ private extension FRadioPlayer {
 
 extension FRadioPlayer {
     
-    private func periodicTimeUpdate(_ time: CMTime) {
+    /// - parameter generation: the item generation the observer was
+    ///   installed for. A tick already queued when its observer was removed
+    ///   still runs, and the legacy playTimeDidChange callback may discard
+    ///   or replace the item: progress is only reported for the item the
+    ///   sample was taken from, still current after the legacy callback.
+    private func periodicTimeUpdate(_ time: CMTime, generation: Int) {
         guard !hasPlayedToEndTime else { return }
+        let item = playerItem
         let playedTime = CMTimeGetSeconds(time)
         currentTime = playedTime
+        guard let item = item, playerItem === item, itemGeneration == generation else { return }
+        reportProgress(time)
     }
     
     /// AVPlayerItemDidPlayToEndTime may post on a thread other than the
@@ -839,8 +1176,9 @@ extension FRadioPlayer {
         }
     }
     
-    private func durationDidChange(_ duration: CMTime) {
-        
+    func durationDidChange(_ duration: CMTime) {
+        let interval = CMTime(seconds: 0.5, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+
         if CMTIME_IS_INDEFINITE(duration) || duration == .zero {
             // Live stream
             self.duration = 0
@@ -849,16 +1187,22 @@ extension FRadioPlayer {
                 player?.removeTimeObserver(timeObserver)
                 self.timeObserver = nil
             }
+
+            // Usually installed when the item was attached already
+            if liveProgressObserver == nil {
+                installLiveProgressObserver()
+            }
             
         } else {
             // Audio file
+            removeLiveProgressObserver()
             self.duration = Double(CMTimeGetSeconds(duration))
-            let interval = CMTime(seconds: 0.5, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
             
             // Registered on the main queue, so the block runs on the actor
+            let generation = itemGeneration
             timeObserver = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main, using: { [weak self] time in
                 MainActor.assumeIsolated {
-                    self?.periodicTimeUpdate(time)
+                    self?.periodicTimeUpdate(time, generation: generation)
                 }
             })
         }
