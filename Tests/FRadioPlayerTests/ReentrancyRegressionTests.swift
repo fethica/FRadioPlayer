@@ -102,7 +102,9 @@ final class ReentrancyRegressionTests: XCTestCase {
     private final class ItemRecorder: FRadioPlayerObserver {
         var items: [URL?] = []
         var playbackStates: [FRadioPlayer.PlaybackState] = []
+        var failureURLs: [URL?] = []
         var onMetadataReset: ((FRadioPlayer) -> Void)?
+        var onFailure: ((FRadioPlayer) -> Void)?
 
         func radioPlayer(_ player: FRadioPlayer, itemDidChange url: URL?) {
             items.append(url)
@@ -114,6 +116,10 @@ final class ReentrancyRegressionTests: XCTestCase {
             guard metadata == nil, let action = onMetadataReset else { return }
             onMetadataReset = nil
             action(player)
+        }
+        func radioPlayer(_ player: FRadioPlayer, didFail failure: FRadioPlayer.Failure) {
+            failureURLs.append(player.radioURL)
+            onFailure?(player)
         }
     }
 
@@ -296,6 +302,115 @@ final class ReentrancyRegressionTests: XCTestCase {
         XCTAssertTrue(item.outputs.contains { $0 === player.metadataOutput })
         XCTAssertEqual(recorder.items, [other])
         XCTAssertEqual(recorder.playbackStates, [.playing])
+    }
+
+    // MARK: - Controls issued during stop and failure
+
+    func testDiscardingStopKeepsStationAssignedFromMetadataReset() throws {
+        let player = FRadioPlayer.shared
+        let other = try TestAudio.silentWAV(seconds: 1)
+        defer { try? FileManager.default.removeItem(at: other) }
+        player.radioURL = fixture
+        XCTAssertEqual(player.duration, 0)
+        let recorder = observe(ItemRecorder())
+        recorder.onMetadataReset = { $0.radioURL = other }
+
+        player.stop(discardingItem: true)
+
+        XCTAssertEqual(player.radioURL, other)
+        XCTAssertEqual(assetURL(player.playerItem), other)
+        XCTAssertEqual(assetURL(player.attachedItem), other)
+        XCTAssertEqual(player.playbackState, .playing)
+    }
+
+    func testFailureIsSuppressedWhenMetadataResetSwitchesStation() throws {
+        let player = FRadioPlayer.shared
+        let other = try TestAudio.silentWAV(seconds: 1)
+        defer { try? FileManager.default.removeItem(at: other) }
+        player.radioURL = fixture
+        XCTAssertEqual(player.duration, 0)
+        let failed = try XCTUnwrap(player.attachedItem)
+        let recorder = observe(ItemRecorder())
+        recorder.onMetadataReset = { $0.radioURL = other }
+
+        player.itemStatusDidChange(failed, newStatus: .failed)
+
+        XCTAssertEqual(assetURL(player.attachedItem), other)
+        XCTAssertNil(player.lastFailure)
+        XCTAssertEqual(recorder.failureURLs, [])
+        XCTAssertNotEqual(player.state, .error)
+    }
+
+    func testFailureDeliveryEndsWhenDidFailSwitchesStation() throws {
+        let player = FRadioPlayer.shared
+        let other = try TestAudio.silentWAV(seconds: 1)
+        defer { try? FileManager.default.removeItem(at: other) }
+        player.radioURL = fixture
+        let failed = try XCTUnwrap(player.attachedItem)
+        let first = observe(ItemRecorder())
+        let second = observe(ItemRecorder())
+        // Either observer can be called first.
+        for recorder in [first, second] {
+            recorder.onFailure = {
+                if $0.radioURL != other { $0.radioURL = other }
+            }
+        }
+
+        player.itemStatusDidChange(failed, newStatus: .failed)
+
+        XCTAssertEqual(first.failureURLs + second.failureURLs, [fixture])
+        XCTAssertEqual(assetURL(player.attachedItem), other)
+        XCTAssertNil(player.lastFailure)
+        XCTAssertNotEqual(player.state, .error)
+    }
+
+    private struct FixedArtworkAPI: FRadioArtworkAPI {
+        let url: URL
+
+        func getArtwork(for metadata: FRadioPlayer.Metadata, _ completion: @escaping @Sendable (URL?) -> Void) {
+            completion(url)
+        }
+    }
+
+    func testDiscardClearsCachedArtworkWhenMetadataResetStopsFile() throws {
+        try assertDiscardClearsCachedArtwork { $0.stop() }
+    }
+
+    func testDiscardClearsCachedArtworkWhenMetadataResetClearsURL() throws {
+        try assertDiscardClearsCachedArtwork { $0.radioURL = nil }
+        XCTAssertNil(FRadioPlayer.shared.radioURL)
+    }
+
+    private func assertDiscardClearsCachedArtwork(onReset: @escaping (FRadioPlayer) -> Void) throws {
+        let player = FRadioPlayer.shared
+        let originalArtworkAPI = player.artworkAPI
+        let originalEnableArtwork = player.enableArtwork
+        defer {
+            player.artworkAPI = originalArtworkAPI
+            player.enableArtwork = originalEnableArtwork
+        }
+        let file = try loadSeekableFile(autoPlay: false)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let artwork = fixture.appendingPathExtension("png")
+        player.artworkAPI = FixedArtworkAPI(url: artwork)
+        player.enableArtwork = true
+        let item = AVMutableMetadataItem()
+        item.value = "Artist - Track" as NSString
+        let group = AVTimedMetadataGroup(items: [item], timeRange: .zero)
+        player.metadataOutput(player.metadataOutput, didOutputTimedMetadataGroups: [group], from: nil)
+        XCTAssertTrue(waitUntil { player.currentArtworkURL == artwork })
+
+        player.enableArtwork = false
+        let recorder = observe(ItemRecorder())
+        recorder.onMetadataReset = onReset
+
+        player.stop(discardingItem: true)
+
+        XCTAssertNil(recorder.onMetadataReset)
+        XCTAssertNil(player.playerItem)
+        XCTAssertNil(player.attachedItem)
+        XCTAssertNil(player.currentMetadata)
+        XCTAssertNil(player.currentArtworkURL)
     }
 
     // MARK: - S26-06: progress after a legacy playTimeDidChange callback

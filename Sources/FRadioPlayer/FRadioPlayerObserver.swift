@@ -123,10 +123,10 @@ public protocol FRadioPlayerObserver: AnyObject {
      Called when playback fails, after playback stops and `lastFailure` is
      set, and before the `.error` state is published. Since 0.5.0.
 
-     Do not drive the player from inside this call. The player publishes
-     `.error` right after it returns, so a `play()`, `stop(discardingItem:)`
-     or `radioURL` change made here is overwritten by that state. Schedule
-     control actions to run after the callback returns:
+     If an observer replaces the station or discards the failed item,
+     the player stops delivering that failure to other observers and
+     skips the old item's `.error` transition. To retry the same item,
+     schedule the retry after the callback returns.
 
      ```swift
      func radioPlayer(_ player: FRadioPlayer, didFail failure: FRadioPlayer.Failure) {

@@ -396,8 +396,10 @@ open class FRadioPlayer: NSObject {
      - parameter discardingItem: whether to drop the current item
      */
     public func stop(discardingItem: Bool) {
+        let assignment = urlAssignment
+        let item = playerItem
         stop()
-        guard discardingItem else { return }
+        guard discardingItem, assignment == urlAssignment, playerItem === item else { return }
         discardItem()
     }
 
@@ -674,7 +676,9 @@ open class FRadioPlayer: NSObject {
         guard creation == itemCreation else { return }
         didStartPlaying = false
         currentMetadata = nil
-        guard creation == itemCreation else { return }
+        // A nested stop or URL reset can invalidate the discard. Clear
+        // its artwork if there is still no item, but leave a replacement alone.
+        guard creation == itemCreation || (item == nil && playerItem == nil) else { return }
         currentArtworkURL = nil
         guard creation == itemCreation, let item = item else { return }
 
@@ -999,11 +1003,16 @@ open class FRadioPlayer: NSObject {
     /// The failure is recorded and reported after playback stops and
     /// before `.error` is published.
     private func failPlayback(_ failure: Failure) {
+        let assignment = urlAssignment
+        let item = playerItem
         stopPlayback(endingLoad: false)
+        guard assignment == urlAssignment, playerItem === item else { return }
         lastFailure = failure
         notifiyObservers { observer in
+            guard assignment == urlAssignment, playerItem === item else { return }
             observer.radioPlayer(self, didFail: failure)
         }
+        guard assignment == urlAssignment, playerItem === item else { return }
         state = .error
     }
 
