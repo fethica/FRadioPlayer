@@ -102,11 +102,18 @@ final class ReentrancyRegressionTests: XCTestCase {
     private final class ItemRecorder: FRadioPlayerObserver {
         var items: [URL?] = []
         var playbackStates: [FRadioPlayer.PlaybackState] = []
+        var onMetadataReset: ((FRadioPlayer) -> Void)?
+
         func radioPlayer(_ player: FRadioPlayer, itemDidChange url: URL?) {
             items.append(url)
         }
         func radioPlayer(_ player: FRadioPlayer, playbackStateDidChange state: FRadioPlayer.PlaybackState) {
             playbackStates.append(state)
+        }
+        func radioPlayer(_ player: FRadioPlayer, metadataDidChange metadata: FRadioPlayer.Metadata?) {
+            guard metadata == nil, let action = onMetadataReset else { return }
+            onMetadataReset = nil
+            action(player)
         }
     }
 
@@ -185,64 +192,171 @@ final class ReentrancyRegressionTests: XCTestCase {
         XCTAssertFalse(recorder.items.contains(fixture), "the superseded URL never became an item")
     }
 
+    func testURLSwitchFromActiveMetadataResetKeepsNewPlaybackState() throws {
+        let player = FRadioPlayer.shared
+        player.isAutoPlay = true
+        player.radioURL = fixture
+        let intermediateURL = try TestAudio.silentWAV(seconds: 2)
+        let finalURL = try TestAudio.silentWAV(seconds: 3)
+        defer {
+            try? FileManager.default.removeItem(at: intermediateURL)
+            try? FileManager.default.removeItem(at: finalURL)
+        }
+        let observer = observe(ItemRecorder())
+        observer.onMetadataReset = { $0.radioURL = finalURL }
+
+        player.radioURL = intermediateURL
+
+        XCTAssertEqual(player.radioURL, finalURL)
+        XCTAssertEqual(assetURL(player.attachedItem), finalURL)
+        XCTAssertEqual(player.playbackState, .playing)
+        XCTAssertEqual(observer.items, [finalURL])
+    }
+
+    // MARK: - Controls issued from the new item's metadata reset
+
+    func testStopFromMetadataResetOfDiscardRebuildKeepsItemDetached() throws {
+        let player = FRadioPlayer.shared
+        player.isAutoPlay = true
+        player.radioURL = fixture
+        player.stop(discardingItem: true)
+        let recorder = observe(ItemRecorder())
+        recorder.onMetadataReset = { $0.stop() }
+
+        player.play()
+
+        let item = try XCTUnwrap(player.playerItem)
+        XCTAssertNil(player.attachedItem)
+        XCTAssertNil(player.liveProgressObserver)
+        XCTAssertEqual(player.playbackState, .stopped)
+        XCTAssertEqual(recorder.playbackStates, [])
+
+        player.play()
+        XCTAssertIdentical(player.attachedItem, item)
+        XCTAssertNotNil(player.liveProgressObserver)
+        XCTAssertEqual(player.playbackState, .playing)
+    }
+
+    func testPlayAfterStoppedFileRebuildAttachesTheRetainedItem() throws {
+        let player = FRadioPlayer.shared
+        player.radioURL = fixture
+        let failed = try XCTUnwrap(player.attachedItem)
+        player.durationDidChange(CMTime(seconds: 12, preferredTimescale: 1))
+        player.itemStatusDidChange(failed, newStatus: .failed)
+        let recorder = observe(ItemRecorder())
+        recorder.onMetadataReset = { $0.stop() }
+
+        player.play()
+
+        let replacement = try XCTUnwrap(player.playerItem)
+        XCTAssertFalse(replacement === failed)
+        XCTAssertEqual(player.playbackState, .stopped)
+        player.play()
+        XCTAssertIdentical(player.attachedItem, replacement)
+        XCTAssertEqual(player.playbackState, .playing)
+        XCTAssertNotNil(player.liveProgressObserver)
+    }
+
+    func testDiscardFromMetadataResetDropsItemAndLetsPlayRebuild() throws {
+        let player = FRadioPlayer.shared
+        player.isAutoPlay = true
+        let recorder = observe(ItemRecorder())
+        recorder.onMetadataReset = { $0.stop(discardingItem: true) }
+
+        player.radioURL = fixture
+
+        XCTAssertNil(player.playerItem)
+        XCTAssertNil(player.attachedItem)
+        XCTAssertNil(player.liveProgressObserver)
+        XCTAssertEqual(player.playbackState, .stopped)
+        XCTAssertEqual(recorder.playbackStates, [])
+
+        let generation = player.itemGeneration
+        player.play()
+        XCTAssertEqual(player.itemGeneration, generation + 1)
+        XCTAssertIdentical(player.attachedItem, try XCTUnwrap(player.playerItem))
+        XCTAssertEqual(player.playbackState, .playing)
+    }
+
+    func testURLSwitchFromMetadataResetKeepsReplacementItem() throws {
+        let player = FRadioPlayer.shared
+        player.isAutoPlay = true
+        let other = try TestAudio.silentWAV(seconds: 1)
+        defer { try? FileManager.default.removeItem(at: other) }
+        let recorder = observe(ItemRecorder())
+        recorder.onMetadataReset = { $0.radioURL = other }
+
+        player.radioURL = fixture
+
+        XCTAssertEqual(player.radioURL, other)
+        let item = try XCTUnwrap(player.playerItem)
+        XCTAssertEqual(assetURL(item), other)
+        XCTAssertIdentical(player.attachedItem, item)
+        XCTAssertEqual(item.outputs.count, 1)
+        XCTAssertTrue(item.outputs.contains { $0 === player.metadataOutput })
+        XCTAssertEqual(recorder.items, [other])
+        XCTAssertEqual(recorder.playbackStates, [.playing])
+    }
+
     // MARK: - S26-06: progress after a legacy playTimeDidChange callback
 
-    /// Acts once from playTimeDidChange, then logs what follows in the same
-    /// main-queue turn. Progress is tagged with the generation of the item
-    /// that was current when the action ran: a sample tagged "old" right
-    /// after the action is the stale one. A new item may legitimately tick
-    /// at once (its observer fires when added), which is tagged "new".
     private final class ActOnTick: FRadioPlayerObserver {
         var action: ((FRadioPlayer) -> Void)?
-        var events: [String] = []
-        private var actedGeneration: Int?
+        private(set) var actionCalls = 0
+        var progress: [TimeInterval] = []
 
         func radioPlayer(_ player: FRadioPlayer, playTimeDidChange currentTime: TimeInterval, duration: TimeInterval) {
-            guard currentTime > 0, let action = action else { return }
+            guard let action else { return }
+            // The action can reset currentTime and reenter this callback.
             self.action = nil
-            events.append("acted")
-            actedGeneration = player.itemGeneration
+            actionCalls += 1
             action(player)
-            // Runs after the time observer block that delivered this tick
-            DispatchQueue.main.async { self.events.append("turn") }
-        }
-        func radioPlayer(_ player: FRadioPlayer, didObserveProgress time: TimeInterval) {
-            guard let acted = actedGeneration else { events.append("progress"); return }
-            // A sample for a newer item is legitimate; one delivered while
-            // no item, or the acted-on item's time, is stale
-            let fresh = player.playerItem != nil && player.itemGeneration > acted && time < 0.1
-            events.append(fresh ? "progress-new" : "progress-old")
         }
 
-        /// Events between the action and the end of that main-queue turn
-        var sameTurn: [String] {
-            guard let start = events.firstIndex(of: "acted") else { return [] }
-            let rest = events[(start + 1)...]
-            return Array(rest.prefix { $0 != "turn" }).filter { $0 != "progress-new" }
+        func radioPlayer(_ player: FRadioPlayer, didObserveProgress time: TimeInterval) {
+            progress.append(time)
         }
     }
 
-    private func runTickAction(_ action: @escaping (FRadioPlayer) -> Void) throws -> ActOnTick {
-        let file = try TestAudio.silentWAV(seconds: 5)
-        addTeardownBlock { try? FileManager.default.removeItem(at: file) }
+    private func runTickAction(_ action: @escaping (FRadioPlayer) -> Void) throws -> AVPlayerItem {
+        let player = FRadioPlayer.shared
+        player.isAutoPlay = false
+        player.radioURL = fixture
+        let item = try XCTUnwrap(player.playerItem)
+        XCTAssertIdentical(player.attachedItem, item)
+        let generation = player.itemGeneration
         let recorder = observe(ActOnTick())
+
+        player.periodicTimeUpdate(CMTime(value: 1, timescale: 2), generation: generation)
+        XCTAssertEqual(recorder.progress, [0.5], "an uninterrupted tick reports progress")
+        recorder.progress.removeAll()
+
         recorder.action = action
-        FRadioPlayer.shared.isAutoPlay = true
-        FRadioPlayer.shared.radioURL = file
-        XCTAssertTrue(waitUntil(timeout: 5) { recorder.events.contains("turn") }, "events: \(recorder.events)")
-        return recorder
+        player.periodicTimeUpdate(CMTime(value: 1, timescale: 1), generation: generation)
+
+        XCTAssertEqual(recorder.actionCalls, 1, "the legacy callback synchronously runs the action")
+        XCTAssertFalse(recorder.progress.contains(1), "no progress for the old item's sample")
+        return item
     }
 
     func testDiscardFromPlayTimeDidChangeDropsTheOldSample() throws {
-        let recorder = try runTickAction { $0.stop(discardingItem: true) }
-        XCTAssertEqual(recorder.sameTurn, [], "no progress for the discarded item")
-        XCTAssertNil(FRadioPlayer.shared.playerItem)
+        _ = try runTickAction { $0.stop(discardingItem: true) }
+        let player = FRadioPlayer.shared
+        XCTAssertNil(player.playerItem)
+        XCTAssertNil(player.attachedItem)
+        XCTAssertEqual(player.playbackState, .stopped)
     }
 
     func testURLReplacementFromPlayTimeDidChangeDropsTheOldSample() throws {
-        let fixture = self.fixture!
-        let recorder = try runTickAction { $0.radioURL = fixture }
-        XCTAssertEqual(recorder.sameTurn, [], "no old-item progress against the new item")
-        XCTAssertEqual(FRadioPlayer.shared.radioURL, fixture)
+        let other = try TestAudio.silentWAV(seconds: 1)
+        defer { try? FileManager.default.removeItem(at: other) }
+        let original = try runTickAction { $0.radioURL = other }
+
+        let player = FRadioPlayer.shared
+        let replacement = try XCTUnwrap(player.playerItem)
+        XCTAssertEqual(player.radioURL, other)
+        XCTAssertEqual(assetURL(replacement), other)
+        XCTAssertFalse(replacement === original)
+        XCTAssertIdentical(player.attachedItem, replacement)
     }
 }
