@@ -173,7 +173,7 @@ final class PlaybackAuthority: FRadioPlayerObserver {
 
 Notes:
 
-- Callbacks arrive on the main actor. Don't drive the player from inside `didFail`; it runs before `.error` is published, so schedule the retry instead.
+- Callbacks arrive on the main actor. Schedule retries after `didFail` returns because the player publishes `.error` after the callback. Starting with 0.5.1, switching stations during the callback stops delivery of the old failure and keeps the new station out of the old error state.
 - The configurator runs on the main actor for every new item (URL change, `play()` after an error, `play()` after `stop(discardingItem: true)`), never for a reattached one. Don't retain the item. A stop, discard or URL change made inside the configurator wins: that item is dropped, not attached. The same holds for one made from the `.loading` callback of the rebuild that follows `stop(discardingItem: true)`. Metadata already queued for a discarded or replaced item is dropped.
 - Switching `recoveryPolicy` to `.hostManaged` cancels a reload the library already scheduled.
 
